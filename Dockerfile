@@ -65,6 +65,14 @@ RUN python3 -m pip install --no-cache-dir \
         "numpy<2" pillow pyyaml tqdm plyfile joblib opencv-python-headless \
         "rembg>=2.0.65" onnxruntime
 
+# Figures for the thesis (diagnostics/make_ch4_fig*.py): matplotlib plus a
+# Japanese font for the labels. The font is the IPAex Gothic file bundled with
+# japanize-matplotlib (IPA Font License; diagnostics/ch4_common.py registers it
+# directly), installed from PyPI rather than apt's fonts-ipaexfont because the
+# Ubuntu mirror was unreachable at the time. matplotlib 3.8.x is the last series
+# built against the NumPy 1.x ABI pinned above.
+RUN python3 -m pip install --no-cache-dir "matplotlib==3.8.4" "japanize-matplotlib==1.1.3"
+
 WORKDIR /workspace
 COPY . /workspace
 

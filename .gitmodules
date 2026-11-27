@@ -14,3 +14,7 @@
 [submodule "cycle-diffusion-for-anime-face"]
 	path = cycle-diffusion-for-anime-face
 	url = https://github.com/tamochaman-nu/cycle-diffusion-for-anime-face
+[submodule "ilvr-for-anime-faceparts"]
+	path = ilvr-for-anime-faceparts
+	url = https://github.com/tamochaman-nu/ilvr-for-anime-faceparts.git
+	branch = ilvr-anime-eye

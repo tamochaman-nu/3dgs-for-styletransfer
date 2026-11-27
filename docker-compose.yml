@@ -65,3 +65,42 @@ services:
               count: all
               capabilities: [gpu]
     ipc: host
+
+  # Masked eye crops -> anime-style eye decals (RGBA) with the ILVR eye DDPM
+  # (eye_decal.py, submodule ilvr-for-anime-faceparts). Runs in the submodule's
+  # own image (PyTorch 2.4 + scikit-image), not the 3DGS image above:
+  #   docker compose run --rm eye-decal [NAME] [extra options] [-- extra ilvr_sample_eye.py options]
+  # Input: EYE_DECAL_INPUT_DIR (crop_parts.py --mask --split_eye_sides output);
+  # output: ./output/eye_decal/NAME.
+  eye-decal:
+    build:
+      context: ./ilvr-for-anime-faceparts
+      args:
+        BASE_IMAGE: ${EYE_DECAL_BASE_IMAGE:-pytorch/pytorch:2.4.1-cuda12.4-cudnn9-devel}
+    image: ilvr-anime-faceparts:latest
+    user: "${UID:-1000}:${GID:-1000}"
+    working_dir: /app
+    entrypoint: ["bash", "/workspace/docker/eye_decal.sh"]
+    volumes:
+      - ./ilvr-for-anime-faceparts:/app:ro
+      - ./eye_decal.py:/workspace/eye_decal.py:ro
+      - ./docker:/workspace/docker:ro
+      - ./output:/workspace/output
+      - ${EYE_DECAL_INPUT_DIR:-./input/eye_decal}:/data/eye_in:ro
+      # *.pt are gitignored in the submodule: point this at the checkpoints' directory
+      - ${EYE_DDPM_DIR:-./ilvr-for-anime-faceparts/ddpm}:/ckpt:ro
+    environment:
+      - HOME=/tmp
+      - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+      - EYE_DECAL_NAME=${EYE_DECAL_NAME:-default}
+      - EYE_DECAL_SEEDS=${EYE_DECAL_SEEDS:-0}
+      - EYE_DDPM_L=${EYE_DDPM_L:-anime-eye32-mp64-left-ema_0.9999_200000.pt}
+      - EYE_DDPM_R=${EYE_DDPM_R:-anime-eye32-mp64-right-ema_0.9999_200000.pt}
+    shm_size: '8gb'
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
