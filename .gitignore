@@ -10,3 +10,4 @@ screenshots
 ckpts_backup/
 diagnostics/
 data/style_refs/
+*.Identifier
