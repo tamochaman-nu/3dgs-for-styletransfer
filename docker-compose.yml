@@ -66,6 +66,73 @@ services:
               capabilities: [gpu]
     ipc: host
 
+  # avatar-bench input (export_bench_ref.py): the photoreal reference + cameras/, and
+  # 2D-only methods added next to it. Paths and names come from .env (BENCH_*); [opts]
+  # are appended and override (argparse: last one wins).
+  #   docker compose run --rm export-bench --reference
+  #   docker compose run --rm export-bench --add_2d SD2D=/data/2d/pasted \
+  #       --add_2d PHOTO2D=/workspace/output/sample04-12119910/colmap/images
+  # /data/2d = BENCH_2D_DIR (read-only), /bench_out = BENCH_OUTPUTS_DIR.
+  export-bench:
+    image: 3dgs-style-transfer:latest
+    user: "${UID:-1000}:${GID:-1000}"
+    entrypoint: ["python3", "/workspace/export_bench_ref.py",
+                 "--model_dir", "/workspace/output/${BENCH_MODEL:-sample04-12119910}",
+                 "--out", "/bench_out",
+                 "--exp", "${BENCH_EXP:-sample04}", "--subject", "${BENCH_SUBJECT:-sample04}"]
+    command: []
+    volumes:
+      - ./output:/workspace/output:ro
+      - ${BENCH_OUTPUTS_DIR:-./output/bench}:/bench_out
+      - ${BENCH_2D_DIR:-./output}:/data/2d:ro
+      # Current scripts instead of the copies baked into the image at build time.
+      - ./export_bench.py:/workspace/export_bench.py:ro
+      - ./export_bench_ref.py:/workspace/export_bench_ref.py:ro
+      - ./style_pipeline:/workspace/style_pipeline:ro
+    environment:
+      - HOME=/tmp
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ipc: host
+
+  # One round of the iterative dataset update (in2n_bake.py; driven by in2n/run_loop.sh).
+  # Work files live in IN2N_WORK_DIR, mounted at /work. [opts] are appended and override.
+  #   docker compose run --rm in2n-bake --out_dir /work/r0/start --render_only
+  #   docker compose run --rm in2n-bake --out_dir /work/r0/bake --targets_dir /work/r0/targets \
+  #       --masks_dir /work/r0/align/masks --views Cam1_frame_00009,Cam1_frame_00010,Cam1_frame_00011
+  in2n-bake:
+    image: 3dgs-style-transfer:latest
+    user: "${UID:-1000}:${GID:-1000}"
+    entrypoint: ["python3", "/workspace/in2n_bake.py",
+                 "--model_dir", "/workspace/output/${BENCH_MODEL:-sample04-12119910}"]
+    command: []
+    volumes:
+      - ./output:/workspace/output:ro
+      - ${IN2N_WORK_DIR:-./output/in2n}:/work
+      # Current scripts instead of the copies baked into the image at build time.
+      - ./in2n_bake.py:/workspace/in2n_bake.py:ro
+      - ./style_transfer.py:/workspace/style_transfer.py:ro
+      - ./style_pipeline:/workspace/style_pipeline:ro
+    environment:
+      - HOME=/tmp
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ipc: host
+
   # Masked eye crops -> anime-style eye decals (RGBA) with the ILVR eye DDPM
   # (eye_decal.py, submodule ilvr-for-anime-faceparts). Runs in the submodule's
   # own image (PyTorch 2.4 + scikit-image), not the 3DGS image above:
