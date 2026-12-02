@@ -13,3 +13,4 @@ docs/
 data/*
 *.Identifier
 .env
+diagnostics/
