@@ -8,3 +8,5 @@ diff_rasterization/dist
 tensorboard_3d
 screenshots
 ckpts_backup/
+diagnostics/
+data/style_refs/
