@@ -12,3 +12,4 @@ diagnostics/
 data/style_refs/
 *.Identifier
 .env
+/sw20_process*.zip

@@ -259,11 +259,65 @@ Useful flags:
 - All standard 3DGS `train.py` flags (`--iterations`, `--resolution`, `--white_background`, …)
   are also accepted, since Step 1 reuses `train.py`'s training loop directly.
 
+## NoobAI (SDXL) stylization
+
+Step 3 can be done by NoobAI-XL + ControlNet (lineart) img2img instead of the
+256×256 DDPM: face crops are ~1000 px, so SDXL's 1024×1024 translates them at
+about 1:1 instead of upsampling ~4×. diffusers needs torch ≥ 2.6 and this image's
+CUDA extensions are built for torch 2.1, so NoobAI runs in its own image
+(`noobai/`, compose service `noobai`) and the two hand files over in the run
+directory. `run_noobai.sh` runs the three stages:
+
+```bash
+# reuse sample03-27243460's reconstruction, stylize every view at the default
+# condition (strength 0.7, cn-scale 0.6), bake, evaluate
+./run_noobai.sh -r sample03-noobai -f sample03-27243460 \
+    -p '1girl, solo, portrait, face, simple background, white background'
+# parameter sweep on every 10th view, no baking yet
+./run_noobai.sh -r sample03-noobai -s render,stylize -p '...' -- \
+    --every 10 --strength 0.5 0.7 0.9 --cn-scale 0.3 0.6 0.9
+```
+
+- **Stage A** — `style_transfer.py --stop_after_render --style_config
+  configs/style_transfer/noobai.yml`: Steps 1-2, then `renders_alpha/` (each
+  view's accumulated opacity) and `renders/face_boxes.json` (schema
+  `face_boxes/v1`: every view's square crop and its clip, the region the bake
+  loss covers). The crop is decided here only, by the same `compute_square`
+  the DDPM path uses (`style_pipeline/face_crop.py`). `face_crop.source:
+  detector` uses res10 on each render; `projection` projects the `--face_only`
+  face sphere into every camera instead (covers profiles and views from above;
+  size calibrated to the detector's).
+- **Stage B** — `noobai/scripts/stylize_3dgs.py` (run as the host user): crops
+  each square (padded with the background colour), translates it at
+  `--size` 1024, puts the render's silhouette back (`--silhouette render`:
+  baking can't move Gaussians, so a changed outline would only become halos),
+  and pastes it into the render. One directory per condition,
+  `noobai/s<strength>_c<cn_scale>/`, with `params.json` (all parameters, model
+  revisions, per-view status), `crops/` previews and the `style_config.yml`
+  Stage C reads. Already-written views are skipped, so it resumes.
+- **Stage C** — `style_transfer.py --style_config noobai/<cond>/style_config.yml
+  --bake_out_subdir <cond>` (`method: external`): Steps 1-2 again, a check that
+  the renders match Stage A's to within `render_tolerance` (it stops
+  otherwise, e.g. if `--face_only` or its thresholds differ), then the usual bake
+  into `bakes/<cond>/{point_cloud_stylized,final_renders,bake_log.json}`.
+  `tools/eval_bake.py` then writes `bakes/<cond>/eval.json` (bake residual,
+  coverage, sharpness).
+
+The run directory must belong to the host user (`run_noobai.sh` creates it):
+the `noobai` container can't write into directories the root-run
+`style-transfer` container created. The models are read from
+`${HF_CACHE_DIR:-~/hf_cache}`; `HF_TOKEN` (only needed to download them) is
+passed from the shell, never stored in the repository. Tests:
+`docker compose run --rm -T noobai python -m unittest discover -s tests` and
+`docker compose run --rm -T -v "$(pwd)/tests:/workspace/tests:ro" --entrypoint
+python3 style-transfer -m unittest discover -s tests`.
+
 ## Known limitations
 
 - DDPM/DDIM here runs at a fixed native resolution (typically 256×256), so the
   stylized face crop is upsampled back to its size in the render and is softer than
-  the render itself. Outside the face crop, the render is left unstylized.
+  the render itself (the NoobAI path above avoids this). Outside the face crop, the
+  render is left unstylized.
 - `convert.py` runs `--no_gpu` by default even though the image's COLMAP build
   supports CUDA SIFT (see `--colmap_gpu` above); pass `--colmap_gpu` explicitly
   to use it, otherwise expect COLMAP to be the slowest step on large image sets.

@@ -21,6 +21,7 @@ import torch.nn.functional as F
 import yaml
 from PIL import Image
 
+from style_pipeline.face_crop import clip_square, compute_square
 from style_pipeline.face_region import detect_face_bbox
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -184,14 +185,10 @@ class DDPMStyleTransfer:
         if bbox is None:
             return None
 
-        x1, y1, x2, y2 = bbox
-        side = int(round(max(x2 - x1, y2 - y1) * self.crop_scale))
-        cx0 = int(round((x1 + x2) / 2 - side / 2))
-        cy0 = int(round((y1 + y2) / 2 - side / 2))
+        cx0, cy0, side = compute_square(bbox, self.crop_scale)
 
         # Overlap between the crop square and the image, in both coordinate frames.
-        ix0, iy0 = max(cx0, 0), max(cy0, 0)
-        ix1, iy1 = min(cx0 + side, w), min(cy0 + side, h)
+        ix0, iy0, ix1, iy1 = clip_square((cx0, cy0, side), w, h)
         px0, py0 = ix0 - cx0, iy0 - cy0
         px1, py1 = px0 + (ix1 - ix0), py0 + (iy1 - iy0)
 
