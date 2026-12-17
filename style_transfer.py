@@ -3,7 +3,11 @@
 #
 # 1. Reconstruct Gaussians from the multi-view input images (standard 3DGS training).
 # 2. Render the trained Gaussians from the input camera poses.
-# 3. Style-transfer each render with cycle-diffusion's unpaired DDPM/DDIM translation.
+# 3. Style-transfer each render with cycle-diffusion's unpaired DDPM/DDIM translation,
+#    or (style config `method: external`) read views stylized by an external tool --
+#    noobai/scripts/stylize_3dgs.py -- from disk. --stop_after_render ends the run after
+#    step 2 instead, writing what such a tool needs: renders/, renders_alpha/ and
+#    renders/face_boxes.json (see STYLE_TRANSFER.md, "NoobAI").
 # 4. Bake the stylized colors onto the Gaussians (freeze geometry/opacity, reset to
 #    diffuse-only color).
 # 5. Optimize the diffuse color (SH degree-0 term) against the stylized renders.
@@ -17,6 +21,7 @@
 #
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -25,14 +30,19 @@ from random import randint
 
 import torch
 import torchvision
+import yaml
 from tqdm import tqdm
 
 from arguments import ModelParams, OptimizationParams, PipelineParams
 from gaussian_renderer import render
 from scene import GaussianModel, Scene
+from style_pipeline.alpha import save_alpha_views
 from style_pipeline.background_removal import remove_background_dir
-from style_pipeline.ddpm_bridge import DDPMStyleTransfer
+from style_pipeline.external_style import load_external_stylized
+from style_pipeline.face_crop import (BOX_SOURCES, build_face_boxes, detector_boxes, projection_boxes, summarize,
+                                      write_face_boxes)
 from style_pipeline.face_region import compute_face_region, prune_gaussians_to_region
+from style_pipeline.depth import save_depth_views
 from utils.general_utils import safe_state
 from utils.loss_utils import l1_loss, ssim
 
@@ -242,14 +252,70 @@ def load_trained_scene(dataset):
     return scene, gaussians
 
 
+def load_style_config(path):
+    """The style config yml (configs/style_transfer/*.yml, or an external
+    stylizer's generated one). Every setting comes from it, never from code
+    defaults: a missing key stops the run."""
+    with open(path) as f:
+        cfg = yaml.safe_load(f)
+    for key in ("method", "face_crop"):
+        if key not in cfg:
+            raise SystemExit(f"{path}: missing {key!r}")
+    if "scale" not in cfg["face_crop"]:
+        raise SystemExit(f"{path}: missing face_crop.scale")
+    return cfg
+
+
+def write_render_handoff(scene, gaussians, pipe, background, rendered, cfg, args, face_region, output_dir):
+    """--stop_after_render: next to renders/, write what an external stylizer
+    needs -- renders_alpha/ (silhouettes), renders_depth/ (depth and camera
+    geometry; style_pipeline/depth.py) and renders/face_boxes.json (the face
+    crop of every view; see style_pipeline/face_crop.py)."""
+    crop = cfg["face_crop"]
+    for key in ("source",) + (("projection_k_default",) if crop.get("source") == "projection" else ()):
+        if key not in crop:
+            raise SystemExit(f"{args.style_config}: missing face_crop.{key} (needed by --stop_after_render)")
+    source, scale = crop["source"], float(crop["scale"])
+    if source not in BOX_SOURCES:
+        raise SystemExit(f"{args.style_config}: face_crop.source must be one of {BOX_SOURCES}, got {source!r}")
+
+    save_alpha_views(scene.getTrainCameras(), gaussians, pipe, os.path.join(output_dir, "renders_alpha"))
+    # Depth + camera geometry for stylizers that reproject one view into another
+    # (noobai/scripts/propagate_3dgs.py).
+    save_depth_views(scene.getTrainCameras(), gaussians, pipe, background, os.path.join(output_dir, "renders_depth"))
+
+    print(f"=== Face crops ({source}, scale {scale}) ===")
+    views, skipped = detector_boxes(rendered, scale, args.face_conf_threshold)
+    projection_k = None
+    if source == "projection":
+        if face_region is None:
+            raise SystemExit("face_crop.source: projection needs --face_only (the face sphere it projects)")
+        detected = views
+        views, skipped, projection_k = projection_boxes(
+            scene.getTrainCameras(), face_region[0], face_region[1], detected, crop["projection_k_default"])
+        print(f"[face_crop] detector alone: {summarize(detected, {n: '' for n in rendered if n not in detected})}; "
+              f"projection k={projection_k:.4f}")
+
+    b, g, r = args.bg_color
+    data = build_face_boxes(
+        views, skipped, source, scale, args.face_conf_threshold, projection_k, (r, g, b),
+        command=" ".join(["style_transfer.py"] + sys.argv[1:]), commit=os.environ.get("GIT_COMMIT") or None,
+    )
+    path = os.path.join(output_dir, "renders", "face_boxes.json")
+    write_face_boxes(path, data)
+    print(f"[face_crop] {summarize(views, skipped)} -> {path}")
+
+
 def render_views(scene, gaussians, pipe, background, out_dir):
-    """Step 2: render the trained Gaussians from every input camera pose."""
-    os.makedirs(out_dir, exist_ok=True)
+    """Step 2: render the trained Gaussians from every input camera pose (saved to out_dir unless it is None)."""
+    if out_dir is not None:
+        os.makedirs(out_dir, exist_ok=True)
     rendered = {}
     with torch.no_grad():
         for cam in tqdm(scene.getTrainCameras(), desc="Rendering input views"):
             image = render(cam, gaussians, pipe, background)["render"].clamp(0, 1)
-            torchvision.utils.save_image(image, os.path.join(out_dir, f"{cam.image_name}.png"))
+            if out_dir is not None:
+                torchvision.utils.save_image(image, os.path.join(out_dir, f"{cam.image_name}.png"))
             rendered[cam.image_name] = image.detach().cpu()
     return rendered
 
@@ -308,7 +374,10 @@ def bake_and_optimize_color(scene, gaussians, pipe, background, stylized, boxes,
     Sobel edges so those few-pixel lines weigh in against the large flat regions.
 
     The loss only covers each view's stylized face crop (boxes): outside it the
-    target is the unstylized render, which would pull colors back to the photo."""
+    target is the unstylized render, which would pull colors back to the photo.
+
+    Writes out_dir/{point_cloud_stylized/point_cloud.ply, final_renders/,
+    bake_log.json} (the EMA loss and Gaussian count every 10 iterations)."""
     with torch.no_grad():
         gaussians._features_rest.zero_()
 
@@ -343,6 +412,7 @@ def bake_and_optimize_color(scene, gaussians, pipe, background, stylized, boxes,
 
     progress = tqdm(range(1, args.style_iterations + 1), desc="Baking style onto Gaussians")
     ema_loss = 0.0
+    log = []
     for it in progress:
         name = names[randint(0, len(names) - 1)]
         cam = cams_by_name[name]
@@ -379,8 +449,18 @@ def bake_and_optimize_color(scene, gaussians, pipe, background, stylized, boxes,
         ema_loss = 0.4 * loss.item() + 0.6 * ema_loss
         if it % 10 == 0:
             progress.set_postfix({"loss": f"{ema_loss:.4f}", "n": gaussians.get_xyz.shape[0]})
+            log.append({"iteration": it, "ema_loss": round(ema_loss, 6), "gaussians": gaussians.get_xyz.shape[0]})
 
     print(f"[bake] final Gaussians={gaussians.get_xyz.shape[0]}")
+
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "bake_log.json"), "w") as f:
+        json.dump({
+            "style_config": args.style_config, "views": len(names), "iterations": args.style_iterations,
+            "bake_geometry": args.bake_geometry, "bake_lambda_edge": args.bake_lambda_edge,
+            "final": {"ema_loss": round(ema_loss, 6), "gaussians": gaussians.get_xyz.shape[0]},
+            "log": log,
+        }, f, indent=1)
 
     ply_path = os.path.join(out_dir, "point_cloud_stylized", "point_cloud.ply")
     gaussians.save_ply(ply_path)
@@ -451,6 +531,11 @@ def main():
                               "and 'exhaustive' otherwise (unordered stills).")
     parser.add_argument("--skip_training", action="store_true",
                          help="Reuse an already-trained point cloud from output/point_cloud")
+    parser.add_argument("--init_ply", type=str, default=None,
+                         help="With --skip_training: replace the loaded Gaussians with this point_cloud.ply "
+                              "(relative to --output_dir, or absolute) before --face_only/rendering/baking, e.g. "
+                              "a previous bake's point_cloud_stylized, so stylizing its renders and baking again "
+                              "refines that bake (iterative dataset update, see STYLE_TRANSFER.md).")
 
     parser.add_argument("--remove_background", action=argparse.BooleanOptionalAction, default=False,
                          help="Preprocess input photos (after COLMAP-dir assembly, before COLMAP runs) by "
@@ -496,6 +581,16 @@ def main():
                          help="Style-transfer config yml: checkpoints, model architecture/schedule "
                               "(via the submodule's ckpts/ddpm/configs/*.yml), sampling steps/eta and "
                               f"face crop scale. Defaults to {DEFAULT_STYLE_CONFIG}.")
+
+    parser.add_argument("--stop_after_render", action="store_true",
+                         help="End the run after Step 2, writing renders_alpha/ and renders/face_boxes.json "
+                              "next to renders/ for an external stylizer (noobai/scripts/stylize_3dgs.py). The "
+                              "style config only needs face_crop (scale, source); see "
+                              "configs/style_transfer/noobai.yml.")
+    parser.add_argument("--bake_out_subdir", type=str, default=None,
+                         help="Write the baking outputs (point_cloud_stylized/, final_renders/, bake_log.json) "
+                              "to <output_dir>/bakes/<name>/ instead of <output_dir>/, so several stylizations "
+                              "of the same reconstruction can be baked side by side.")
 
     parser.add_argument("--style_iterations", type=int, default=3000,
                          help="Number of appearance-optimization steps for baking the style")
@@ -585,7 +680,16 @@ def main():
         scene, gaussians = load_trained_scene(dataset)
     else:
         scene, gaussians = reconstruct_gaussians(dataset, opt, pipe)
+    if args.init_ply:
+        if not args.skip_training:
+            raise SystemExit("--init_ply needs --skip_training (it replaces an already-trained point cloud)")
+        init_ply = args.init_ply if os.path.isabs(args.init_ply) else os.path.join(output_dir, args.init_ply)
+        gaussians.load_ply(init_ply)
+        print(f"[init_ply] Gaussians replaced by {init_ply} ({gaussians.get_xyz.shape[0]} points)")
 
+    style_cfg = load_style_config(args.style_config)
+
+    face_region = None
     if args.face_only:
         print("=== Restricting reconstruction to the face region ===")
         center, radius = compute_face_region(
@@ -595,24 +699,44 @@ def main():
             margin_ratio=args.face_region_margin,
             distance_percentile=args.face_region_percentile,
         )
+        face_region = (center, radius)
         num_pruned, num_remaining = prune_gaussians_to_region(gaussians, center, radius)
         print(f"[face_only] kept {num_remaining} Gaussians, pruned {num_pruned} "
               f"(region center={center}, radius={radius:.4f})")
 
     print("=== Step 2: rendering the trained Gaussians ===")
-    rendered = render_views(scene, gaussians, pipe, background, os.path.join(output_dir, "renders"))
+    # An external stylization was made from Stage A's renders/, which load_external_stylized checks this
+    # run's renders against -- so leave them as they are (overwriting them would make that check compare the
+    # renders with themselves, and readers of renders/ running alongside could see half-written files).
+    external_bake = style_cfg["method"] == "external" and not args.stop_after_render
+    rendered = render_views(scene, gaussians, pipe, background,
+                            None if external_bake else os.path.join(output_dir, "renders"))
 
-    print("=== Step 3: style transfer via cycle-diffusion (DDPM/DDIM) ===")
-    style_transfer = DDPMStyleTransfer(args.style_config)
-    stylized, boxes = stylize_views(
-        rendered, style_transfer, background, args.face_conf_threshold, os.path.join(output_dir, "stylized"),
-    )
-    del style_transfer
-    torch.cuda.empty_cache()
+    if args.stop_after_render:
+        write_render_handoff(scene, gaussians, pipe, background, rendered, style_cfg, args, face_region, output_dir)
+        print("Stopped after rendering (--stop_after_render).")
+        return
 
-    print("=== Steps 4-5: baking + optimizing the stylized color onto the Gaussians ===")
+    if style_cfg["method"] == "external":
+        print(f"=== Step 3: reading externally stylized views ({args.style_config}) ===")
+        stylized, boxes = load_external_stylized(style_cfg, args.style_config, rendered)
+    else:
+        # Imported here: it pulls in the cycle-diffusion submodule, which an
+        # external-method run doesn't need.
+        from style_pipeline.ddpm_bridge import DDPMStyleTransfer
+
+        print("=== Step 3: style transfer via cycle-diffusion (DDPM/DDIM) ===")
+        style_transfer = DDPMStyleTransfer(args.style_config)
+        stylized, boxes = stylize_views(
+            rendered, style_transfer, background, args.face_conf_threshold, os.path.join(output_dir, "stylized"),
+        )
+        del style_transfer
+        torch.cuda.empty_cache()
+
+    bake_dir = os.path.join(output_dir, "bakes", args.bake_out_subdir) if args.bake_out_subdir else output_dir
+    print(f"=== Steps 4-5: baking + optimizing the stylized color onto the Gaussians -> {bake_dir} ===")
     bake_and_optimize_color(
-        scene, gaussians, pipe, background, stylized, boxes, opt, args, output_dir,
+        scene, gaussians, pipe, background, stylized, boxes, opt, args, bake_dir,
     )
 
     print("Done.")

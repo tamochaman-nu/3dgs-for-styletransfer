@@ -10,9 +10,15 @@ services:
       - ./configs:/workspace/configs
       - ./cycle-diffusion-for-anime-face/ckpts:/workspace/cycle-diffusion-for-anime-face/ckpts
       - ${STYLE_REFS_DIR:-./data/style_refs}:/workspace/data/style_refs
+      # Current pipeline code instead of the copies baked into the image at build time
+      # (rebuilding the image also rebuilds COLMAP and the CUDA extensions).
+      - ./style_transfer.py:/workspace/style_transfer.py:ro
+      - ./style_pipeline:/workspace/style_pipeline:ro
+      - ./tools:/workspace/tools:ro
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - GIT_COMMIT=${GIT_COMMIT:-}
     deploy:
       resources:
         reservations:
@@ -21,6 +27,38 @@ services:
               count: all
               capabilities: [gpu]
     ipc: host
+
+  # NoobAI-XL + ControlNet (lineart) img2img, the external stylizer of the NoobAI
+  # pipeline (noobai/scripts/stylize_3dgs.py; run_noobai.sh runs it between the
+  # style-transfer stages). Its own image: diffusers needs torch >= 2.6, the
+  # style-transfer image's CUDA extensions are built for torch 2.1. Runs as the host
+  # user (HOST_UID/HOST_GID, which run_noobai.sh sets from `id -u`/`id -g`) so it can
+  # write output/<run>/noobai/ in a run directory the host user created.
+  noobai:
+    build:
+      context: ./noobai
+      args:
+        UID: ${HOST_UID:-1000}       # bash では UID が readonly なので HOST_UID を使う
+        GID: ${HOST_GID:-1000}
+    image: noobai:cu126
+    shm_size: "16gb"
+    environment:
+      - HF_TOKEN                     # only needed to download the models; not stored in this repo
+      - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+      - GIT_COMMIT=${GIT_COMMIT:-}
+    stdin_open: true
+    tty: true
+    volumes:
+      - ./noobai:/workspace
+      - ${HF_CACHE_DIR:-${HOME}/hf_cache}:/cache/huggingface
+      - ./output:/data/3dgs
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]       # GPU 1 is often busy with other users' training
+              capabilities: [gpu]
 
   # Face-only COLMAP dataset for other 3DGS stylization methods (export_colmap_face.py,
   # docs/face_region_and_background.md):

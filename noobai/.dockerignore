@@ -1,0 +1,3 @@
+# Dockerfile は COPY しないのでビルドコンテキストには何も送らない
+*
+!Dockerfile

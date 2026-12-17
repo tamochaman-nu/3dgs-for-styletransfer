@@ -8,9 +8,8 @@ diff_rasterization/dist
 tensorboard_3d
 screenshots
 ckpts_backup/
-# local documentation, not tracked
-docs/
-data/*
+diagnostics/
+data/style_refs/
 *.Identifier
 .env
-diagnostics/
+/sw20_process*.zip

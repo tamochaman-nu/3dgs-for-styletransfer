@@ -1,0 +1,21 @@
+# Same as noobai.yml but with face crops from the projected --face_only sphere (every view gets a crop,
+# also profiles and views the detector misses as the face gets stylized over iterations).
+
+# Stage A of the NoobAI pipeline (run_noobai.sh): style_transfer.py --stop_after_render
+# with this config writes renders/, renders_alpha/ and renders/face_boxes.json for
+# noobai/scripts/stylize_3dgs.py. Stage C then bakes with the style_config.yml that
+# script writes next to each stylization (output/<run>/noobai/<cond>/style_config.yml),
+# not with this file. Every key is required; style_transfer.py has no fallback defaults.
+
+method: external
+
+face_crop:
+  # Side of the square crop = this * the face bbox's longer side (same formula as the
+  # DDPM methods' face_crop.scale).
+  scale: 2.0
+  # detector: res10 face detector on each render (misses profiles / views from above).
+  # projection: the --face_only face sphere projected into every camera (needs
+  #   --face_only); its size is calibrated to the detector's on views that have both.
+  source: projection
+  # projection only: size factor when fewer than 5 views have both kinds of crop.
+  projection_k_default: 1.0

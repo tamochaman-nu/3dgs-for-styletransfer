@@ -75,6 +75,13 @@ def detect_face_bbox(image_bgr, conf_threshold=0.5):
     """Returns the highest-confidence face bbox as (x1, y1, x2, y2) in
     image_bgr's own pixel coordinates, or None if nothing scores above
     conf_threshold."""
+    found = detect_face(image_bgr, conf_threshold)
+    return None if found is None else found[0]
+
+
+def detect_face(image_bgr, conf_threshold=0.5):
+    """detect_face_bbox plus the detection's confidence: ((x1, y1, x2, y2),
+    conf), or None."""
     net = _get_face_net()
     h, w = image_bgr.shape[:2]
     blob = cv2.dnn.blobFromImage(
@@ -94,7 +101,7 @@ def detect_face_bbox(image_bgr, conf_threshold=0.5):
                 max(0, int(round(x1))), max(0, int(round(y1))),
                 min(w, int(round(x2))), min(h, int(round(y2))),
             )
-    return best_box
+    return None if best_box is None else (best_box, best_conf)
 
 
 def _read_colmap_images_bin(path):

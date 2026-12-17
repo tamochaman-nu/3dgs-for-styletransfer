@@ -80,8 +80,28 @@ def raster_colors(cam, g, colors):
     return img
 
 
+def scaled_camera(c, s, width=None, height=None):
+    """The same camera with the image scaled by s (principal point stays at the center)."""
+    w = width if width is not None else int(round(c["width"] * s))
+    h = height if height is not None else int(round(c["height"] * s))
+    fx, fy = c["K"][0][0] * w / c["width"], c["K"][1][1] * h / c["height"]
+    K = [[fx, 0.0, (w - 1) / 2], [0.0, fy, (h - 1) / 2], [0.0, 0.0, 1.0]]
+    return {**c, "K": K, "width": w, "height": h}
+
+
 @torch.no_grad()
-def render_all(cam_dict, g, bg):
+def render_all(cam_dict, g, bg, supersample=1):
+    """Renders at supersample x the camera's size and box-filters down (rgb and
+    alpha averaged, depth alpha-weighted)."""
+    if supersample > 1:
+        k = supersample
+        rgb, depth, alpha = render_all(scaled_camera(cam_dict, k, cam_dict["width"] * k, cam_dict["height"] * k),
+                                       g, bg)
+        pool = lambda x: torch.nn.functional.avg_pool2d(x.unsqueeze(0), k).squeeze(0)
+        a = pool(alpha.unsqueeze(0))[0]
+        zs = pool((depth * alpha).unsqueeze(0))[0]
+        d = torch.where(a > 1e-6, zs / a.clamp_min(1e-6), torch.zeros_like(zs))
+        return pool(rgb), d, a
     cam = minicam(cam_dict)
     rgb = render(cam, g, PIPE, bg)["render"]
     ones = torch.ones_like(g.get_xyz)
@@ -144,6 +164,11 @@ def main():
     p.add_argument("--exp", required=True)
     p.add_argument("--subject", required=True)
     p.add_argument("--method", default="P")
+    p.add_argument("--bake", action="append", default=None, metavar="LABEL=PLY:TARGETS",
+                   help="export this bake as method LABEL instead of --method (repeatable): PLY = its "
+                        "point_cloud.ply, TARGETS = the directory of its stylized targets (<img_name>.png), both "
+                        "relative to --model_dir, e.g. prop_orig=bakes/prop_orig/point_cloud_stylized/"
+                        "point_cloud.ply:noobai/prop_orig (run_noobai.sh / propagate_3dgs.py layout)")
     p.add_argument("--sh_degree", type=int, default=3)
     p.add_argument("--n_orbit", type=int, default=48)
     p.add_argument("--orbit_span_scale", type=float, default=1.0,
@@ -156,6 +181,12 @@ def main():
     p.add_argument("--face_hit_ratio_threshold", type=float, default=0.5)
     p.add_argument("--face_region_percentile", type=float, default=90.0)
     p.add_argument("--face_region_margin", type=float, default=0.6)
+    p.add_argument("--out_short_side", type=int, default=0,
+                   help="write every view with this shorter side (e.g. avatar-bench eval_res), rendered at "
+                        "--supersample x that size and box-filtered; targets are resized to match. 0 = full size")
+    p.add_argument("--supersample", type=int, default=2)
+    p.add_argument("--prune", action="append", default=[], metavar="LABEL",
+                   help="also restrict this --bake method to the face region (methods trained on the whole scene)")
     a = p.parse_args()
 
     root = os.path.join(a.out, a.exp, a.subject)
@@ -168,9 +199,23 @@ def main():
         cj = json.load(f)
     train = [bench_camera(os.path.splitext(c["img_name"])[0], c["rotation"], c["position"],
                           c["fx"], c["fy"], c["width"], c["height"]) for c in cj]
+    if a.out_short_side:
+        train = [scaled_camera(c, a.out_short_side / min(c["width"], c["height"])) for c in train]
+    ss = a.supersample if a.out_short_side else 1
 
-    stylized = GaussianModel(a.sh_degree)
-    stylized.load_ply(os.path.join(a.model_dir, "point_cloud_stylized", "point_cloud.ply"))
+    specs = [(a.method, "point_cloud_stylized/point_cloud.ply", "stylized")]
+    if a.bake:
+        specs = []
+        for spec in a.bake:
+            label, rest = spec.split("=", 1)
+            ply, tdir = rest.split(":", 1)
+            specs.append((label, ply, tdir))
+    methods = []
+    for label, ply, tdir in specs:
+        g = GaussianModel(a.sh_degree)
+        g.load_ply(os.path.join(a.model_dir, ply))
+        methods.append((label, g, os.path.join(a.model_dir, tdir)))
+    stylized = methods[0][1]
     iters = glob.glob(os.path.join(a.model_dir, "point_cloud", "iteration_*"))
     last = max(iters, key=lambda d: int(re.search(r"iteration_(\d+)", d).group(1)))
     reference = GaussianModel(a.sh_degree)
@@ -184,8 +229,11 @@ def main():
                                    conf_threshold=a.face_conf_threshold, hit_ratio_threshold=a.face_hit_ratio_threshold,
                                    margin_ratio=a.face_region_margin, distance_percentile=a.face_region_percentile)
         prune_gaussians_to_region(reference, c, r)
+        for label, g, _ in methods:
+            if label in a.prune:
+                prune_gaussians_to_region(g, c, r)
     print(f"[export] reference {last}: {n_ref} -> {reference.get_xyz.shape[0]} Gaussians; "
-          f"stylized: {stylized.get_xyz.shape[0]}")
+          + ", ".join(f"{label}: {g.get_xyz.shape[0]}" for label, g, _ in methods))
 
     center = np.median(stylized.get_xyz.detach().cpu().numpy(), axis=0)
     orbit, span = orbit_cameras(train, center, a.n_orbit, a.orbit_span_scale)
@@ -194,18 +242,26 @@ def main():
         with open(os.path.join(root, "cameras", f"{split}.json"), "w") as f:
             json.dump({"cams": cams, "order": [c["id"] for c in cams]}, f, indent=1)
         for c in cams:
-            for model_name, g in (("reference", reference), (a.method, stylized)):
-                save_view(root, model_name, split, c["id"], *render_all(c, g, bg))
+            for model_name, g in [("reference", reference)] + [(label, g) for label, g, _ in methods]:
+                save_view(root, model_name, split, c["id"], *render_all(c, g, bg, ss))
 
-    tdir = os.path.join(root, a.method, "targets", "train")
-    os.makedirs(tdir)
-    n_t = 0
-    for c in cj:
-        src = os.path.join(a.model_dir, "stylized", f"{c['img_name']}.png")
-        if os.path.exists(src):
-            shutil.copy(src, os.path.join(tdir, f"{os.path.splitext(c['img_name'])[0]}.png"))
-            n_t += 1
-    print(f"[export] {n_t} train targets copied; wrote {root}")
+    for label, _, src_dir in methods:
+        tdir = os.path.join(root, label, "targets", "train")
+        os.makedirs(tdir)
+        n_t = 0
+        for c in cj:
+            src = os.path.join(src_dir, f"{c['img_name']}.png")
+            if os.path.exists(src):
+                dst = os.path.join(tdir, f"{os.path.splitext(c['img_name'])[0]}.png")
+                if a.out_short_side:
+                    from PIL import Image
+                    cam = next(t for t in train if t["id"] == os.path.splitext(c["img_name"])[0])
+                    Image.open(src).convert("RGB").resize((cam["width"], cam["height"]), Image.BOX).save(dst)
+                else:
+                    shutil.copy(src, dst)
+                n_t += 1
+        print(f"[export] {label}: {n_t} train targets copied")
+    print(f"[export] wrote {root}")
 
 
 if __name__ == "__main__":
